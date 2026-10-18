@@ -56,18 +56,43 @@ sudo sh -c 'echo "1a86 7523" > /sys/bus/usb-serial/drivers/option1/new_id'
 
 #### udev Rule (persistent naming)
 
-Create `/etc/udev/rules.d/99-n2k.rules`:
+Without a rule the adapter is `ttyUSB0`, and it can become `ttyUSB1` as soon as another USB
+serial device is plugged in. A udev rule gives it a fixed name. Create
+`/etc/udev/rules.d/99-n2k.rules`:
 
 ```
 SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", SYMLINK+="ttyNMEA2000"
 ```
 
-Then reload:
+Inside `ATTRS{...}` goes the **attribute name**, the quoted value goes on the right:
+`ATTRS{idVendor}=="1a86"` (not `ATTRS{1a86}=="1a86"`, which asks for an attribute called
+“1a86” and never matches).
+
+Then reload the rules and fire a real **add** event for the device:
 
 ```bash
 sudo udevadm control --reload-rules
-sudo udevadm trigger
+sudo udevadm trigger --action=add --sysname-match=ttyUSB0
 ```
+
+> Plain `udevadm trigger` is not enough on its own: its default action is `change`, not
+> `add` (`man udevadm`). Replugging the adapter works too.
+
+Check the symlink — **it is not under `/dev/ttyUSB*`**, it has its own name:
+
+```bash
+ls -l /dev/ttyNMEA2000
+```
+
+If it does not appear, ask udev what it does with that device instead of guessing:
+
+```bash
+sudo udevadm test --action=add /sys/class/tty/ttyUSB0 2>&1 | grep -i "n2k\|ttyNMEA"
+sudo udevadm info -a -n /dev/ttyUSB0 | grep -E "idVendor|idProduct"
+```
+
+`udevadm test` prints the rules that matched and the symlink it would create; if the rule is
+listed there, udev can see it and the only missing piece was the `add` event above.
 
 ## Protocol
 
@@ -236,26 +261,48 @@ the old `socketcan` module.)
 
 ### 2. SignalK Provider Configuration
 
-Edit `/home/pi/.signalk/settings.json` (or your SignalK config path) and add this pipe element:
+Easiest way: use the SignalK web UI — **Data → Connections → Add**, protocol **NMEA 2000**,
+data type **canbus-canboatjs**, interface `vcan0`, id `N2K`.
+
+If you prefer to edit the file, add **one object to the existing `pipedProviders` array** in
+`~/.signalk/settings.json` — the surrounding structure looks like this:
 
 ```json
 {
-    "pipeElements": [{
+  "pipedProviders": [
+    {
+      "...": "your other providers stay here"
+    },
+    {
+      "pipeElements": [{
         "type": "providers/simple",
         "options": {
-            "type": "NMEA2000",
-            "subOptions": {
-                "type": "canbus-canboatjs",
-                "interface": "vcan0",
-                "uniqueNumber": 1199691,
-                "useCamelCompat": false
-            }
+          "type": "NMEA2000",
+          "subOptions": {
+            "type": "canbus-canboatjs",
+            "interface": "vcan0",
+            "uniqueNumber": 1199691,
+            "useCamelCompat": false
+          }
         }
-    }],
-    "id": "N2K",
-    "enabled": true
+      }],
+      "id": "N2K",
+      "enabled": true
+    }
+  ]
 }
 ```
+
+> ⛔ **Never replace the whole `settings.json` with that block.** The file also holds
+> `security`, `ssl`, `interfaces` and every other connection. Overwriting it wipes the
+> security configuration — the web UI then comes up without the *Restart* and *Logout*
+> buttons — and makes all previous providers disappear. Take a backup
+> (`cp ~/.signalk/settings.json ~/.signalk/settings.json.bak`), insert the object into the
+> array, then validate before restarting:
+>
+> ```bash
+> python3 -m json.tool ~/.signalk/settings.json > /dev/null && echo "JSON valido"
+> ```
 
 ### 3. Verify Data Flow
 
