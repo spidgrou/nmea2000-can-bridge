@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-n2k_bridge_v2.py  —  NMEA 2000 → virtual CAN bridge (version 2.3)
+n2k_bridge_v2.py  —  NMEA 2000 → virtual CAN bridge (version 2.3.1)
 --------------------------------------------------------------------
 Reads NMEA 2000 frames from a serial port (CH340/ch341 USB adapter)
 and forwards them to a virtual CAN interface (vcan0) for SignalK.
@@ -74,7 +74,7 @@ class Stats:
         print(f"  Sync resets:      {self.sync_resets}")
         print(f"  Errors:           {self.errors}")
         print(f"  Bytes read:       {self.total_raw}")
-        print(f"  Avg speed:        {self.frames_valid / uptime:.1f} frame/s")
+        print(f"  Avg speed:        {self.frames_valid / max(uptime, 1e-6):.1f} frame/s")
         print("-----------------------------\n")
         self._last_log = time.monotonic()
 
@@ -298,6 +298,18 @@ def reopen_serial(ser, buffer):
     return new_ser
 
 
+def reopen_can(bus):
+    """Shut down a dead CAN bus handle (ignoring errors) and reopen it."""
+    try:
+        bus.shutdown()
+    except Exception:
+        pass
+    time.sleep(2)
+    new_bus = can.interface.Bus(CAN_INTERFACE, bustype='socketcan')
+    print(f"[RECOVERY] CAN bus re-opened: {CAN_INTERFACE}")
+    return new_bus
+
+
 def main():
     global running
     signal.signal(signal.SIGINT, signal_handler)
@@ -309,7 +321,7 @@ def main():
     last_valid_frame = time.monotonic()
     consecutive_errors = 0
 
-    print(f"\n=== N2K Bridge v2.3 ===")
+    print(f"\n=== N2K Bridge v2.3.1 ===")
     print(f"Port:      {SERIAL_PORT} @ {SERIAL_BAUD} baud")
     print(f"CAN:       {CAN_INTERFACE}")
     print(f"Verbose:   {VERBOSE}")
@@ -371,23 +383,23 @@ def main():
 
                 stats.frames_deduped = dedup.dropped
 
-                # 3. Sync timeout: if no valid frame received for too long
-                if (len(buffer) > 0 and
-                    time.monotonic() - last_valid_frame > CLEAR_TIMEOUT and
-                    running):
-                    print(f"[SYNC] Timeout — no valid frame for {CLEAR_TIMEOUT}s. "
-                          f"Buffer={len(buffer)} bytes. Resetting.")
-                    if VERBOSE and len(buffer) > 0:
-                        print(f"  Buffer dump (max 60 bytes): {buffer[:60].hex(' ')}")
-                    buffer.clear()
-                    stats.sync_resets += 1
-
-                # 4. Periodic logging
-                stats.maybe_log()
-
             else:
                 # No data — brief pause to keep CPU low
                 time.sleep(0.001)
+
+            # 3. Sync timeout: if no valid frame received for too long
+            if (len(buffer) > 0 and
+                time.monotonic() - last_valid_frame > CLEAR_TIMEOUT and
+                running):
+                print(f"[SYNC] Timeout — no valid frame for {CLEAR_TIMEOUT}s. "
+                      f"Buffer={len(buffer)} bytes. Resetting.")
+                if VERBOSE and len(buffer) > 0:
+                    print(f"  Buffer dump (max 60 bytes): {buffer[:60].hex(' ')}")
+                buffer.clear()
+                stats.sync_resets += 1
+
+            # 4. Periodic logging
+            stats.maybe_log()
 
             consecutive_errors = 0  # Reset only after a successful iteration
 
@@ -410,12 +422,12 @@ def main():
             consecutive_errors += 1
             print(f"[ERROR] CAN: {e}")
             if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
-                print(f"[RECOVERY] {consecutive_errors} consecutive CAN errors — re-opening serial port...")
+                print(f"[RECOVERY] {consecutive_errors} consecutive CAN errors — re-opening CAN bus...")
                 try:
-                    ser = reopen_serial(ser, buffer)
+                    bus = reopen_can(bus)
                     consecutive_errors = 0
                 except Exception as re:
-                    print(f"[RECOVERY] Re-open failed: {re}. Retrying on next cycle.")
+                    print(f"[RECOVERY] CAN re-open failed: {re}. Retrying on next cycle.")
                     time.sleep(5)
             else:
                 time.sleep(1)
@@ -438,8 +450,14 @@ def main():
     # Clean shutdown
     print("\nShutting down bridge...")
     stats.log()
-    ser.close()
-    bus.shutdown()
+    try:
+        ser.close()
+    except Exception:
+        pass
+    try:
+        bus.shutdown()
+    except Exception:
+        pass
     print("Bridge stopped.")
 
 
