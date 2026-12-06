@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-n2k_bridge_v2.py  —  NMEA 2000 → virtual CAN bridge (version 2.0)
+n2k_bridge_v2.py  —  NMEA 2000 → virtual CAN bridge (version 2.3)
 --------------------------------------------------------------------
 Reads NMEA 2000 frames from a serial port (CH340/ch341 USB adapter)
 and forwards them to a virtual CAN interface (vcan0) for SignalK.
@@ -309,7 +309,7 @@ def main():
     last_valid_frame = time.monotonic()
     consecutive_errors = 0
 
-    print(f"\n=== N2K Bridge v2.1 ===")
+    print(f"\n=== N2K Bridge v2.3 ===")
     print(f"Port:      {SERIAL_PORT} @ {SERIAL_BAUD} baud")
     print(f"CAN:       {CAN_INTERFACE}")
     print(f"Verbose:   {VERBOSE}")
