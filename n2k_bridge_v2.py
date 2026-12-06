@@ -40,6 +40,15 @@ LOG_INTERVAL = 60        # Print statistics every X seconds
 VERBOSE = True           # Print every frame to stdout
 MAX_CONSECUTIVE_ERRORS = 20  # Auto-recover serial port after this many consecutive errors
 
+# Duplicate suppression (see DuplicateFilter below).
+# Some N2K devices repeat the same PGN payload several times per second.
+# SignalK republishes every received value, so identical repeats waste CPU.
+# Listed PGNs are forwarded only when the payload changes, or at most once
+# every DEDUP_KEEPALIVE seconds so the values stay fresh in SignalK.
+DEDUP_PGNS = [127489]    # Engine Dynamic Parameters (26 bytes, fast-packet)
+DEDUP_KEEPALIVE = 1.0    # forward an unchanged message at least every X seconds
+
+
 # ============================================================
 # STATISTICS
 # ============================================================
@@ -49,6 +58,7 @@ class Stats:
         self.frames_valid = 0    # N2K frames forwarded to CAN
         self.frames_invalid = 0  # frames discarded (bad DLC, wrong markers, etc.)
         self.frames_dropped = 0  # lost due to buffer full
+        self.frames_deduped = 0  # identical repeats held back by DuplicateFilter
         self.sync_resets = 0     # buffer cleared due to sync loss
         self.errors = 0          # total exceptions
         self._last_log = time.monotonic()
@@ -60,6 +70,7 @@ class Stats:
         print(f"  Valid frames:     {self.frames_valid}")
         print(f"  Invalid frames:   {self.frames_invalid}")
         print(f"  Dropped frames:   {self.frames_dropped}")
+        print(f"  Deduped frames:   {self.frames_deduped}")
         print(f"  Sync resets:      {self.sync_resets}")
         print(f"  Errors:           {self.errors}")
         print(f"  Bytes read:       {self.total_raw}")
@@ -118,6 +129,72 @@ def extract_can_message(frame):
         is_extended_id=is_extended,
         check=True  # let python-can validate it
     )
+
+
+# ============================================================
+# DUPLICATE SUPPRESSION
+# ============================================================
+class DuplicateFilter:
+    """
+    Hold back fast-packet messages whose payload is a repeat of the last one.
+
+    A N2K device may send the same PGN several times per second with identical
+    content; SignalK republishes every value it receives, so those repeats cost
+    CPU for no information. Messages listed in DEDUP_PGNS are reassembled and
+    forwarded only when the payload changes, or at most once every
+    DEDUP_KEEPALIVE seconds to keep the values fresh.
+
+    Frames for other PGNs, orphan fragments and anything that does not look
+    like a fast packet are passed through untouched.
+    """
+
+    def __init__(self, keepalive=DEDUP_KEEPALIVE):
+        self.keepalive = keepalive
+        self.pending = {}   # can_id -> {'frames': [...], 'buf': bytes, 'need': int}
+        self.last = {}      # can_id -> (payload, timestamp)
+        self.dropped = 0    # frames held back
+
+    def feed(self, msg):
+        """Feed one frame; return the list of frames to forward (may be empty)."""
+        can_id = msg.arbitration_id
+        data = msg.data
+        if len(data) < 2:
+            return [msg]
+
+        counter = data[0] & 0x1F
+        need = data[1]
+        now = time.monotonic()
+
+        if counter == 0:
+            if not 9 <= need <= 223:
+                # Not a plausible fast-packet length: pass through untouched
+                return [msg]
+            # First frame of a fast packet: buffer it, forward later if needed
+            self.pending[can_id] = {'frames': [msg], 'buf': bytes(data[2:8]),
+                                    'need': need}
+            return []
+
+        pending = self.pending.get(can_id)
+        if pending is None:
+            # Orphan fragment: never drop silently
+            return [msg]
+
+        pending['frames'].append(msg)
+        pending['buf'] += data[1:8]
+        if len(pending['buf']) < pending['need']:
+            return []
+
+        del self.pending[can_id]
+        payload = pending['buf'][:pending['need']]
+        frames = pending['frames']
+
+        previous = self.last.get(can_id)
+        if previous is not None and payload == previous[0] and now - previous[1] < self.keepalive:
+            self.dropped += len(frames)
+            return []
+
+        self.last[can_id] = (payload, now)
+        return frames
 
 
 # ============================================================
@@ -208,6 +285,19 @@ def signal_handler(sig, frame):
     running = False
 
 
+def reopen_serial(ser, buffer):
+    """Close a dead serial handle (ignoring close errors), clear buffer, and reopen."""
+    try:
+        ser.close()
+    except Exception:
+        pass
+    buffer.clear()
+    time.sleep(2)
+    new_ser = serial.Serial(SERIAL_PORT, SERIAL_BAUD, timeout=0.1)
+    print(f"[RECOVERY] Serial re-opened: {new_ser.portstr}")
+    return new_ser
+
+
 def main():
     global running
     signal.signal(signal.SIGINT, signal_handler)
@@ -215,6 +305,7 @@ def main():
 
     stats = Stats()
     buffer = bytearray()
+    dedup = DuplicateFilter()
     last_valid_frame = time.monotonic()
     consecutive_errors = 0
 
@@ -245,8 +336,6 @@ def main():
     # Main loop
     while running:
         try:
-            consecutive_errors = 0  # Reset on any successful iteration
-
             # 1. Read data from serial
             waiting = ser.in_waiting
             if waiting > 0:
@@ -263,18 +352,24 @@ def main():
 
                 # 2. Process complete frames in the buffer
                 for msg in scan_buffer(buffer, stats):
-                    bus.send(msg)
-                    stats.frames_valid += 1
+                    pgn = (msg.arbitration_id >> 8) & 0x3FFFF
+                    out = dedup.feed(msg) if pgn in DEDUP_PGNS else [msg]
 
+                    # A frame was received even if it is held back as a duplicate
                     if time.monotonic() - last_valid_frame > CLEAR_TIMEOUT:
                         print(f"[SYNC] Sync recovered after {CLEAR_TIMEOUT}s of silence")
                     last_valid_frame = time.monotonic()
 
-                    if VERBOSE and stats.frames_valid <= 10:
-                        pgn = (msg.arbitration_id >> 8) & 0x3FFFF
+                    for frame_out in out:
+                        bus.send(frame_out)
+                        stats.frames_valid += 1
+
+                    if out and VERBOSE and stats.frames_valid <= 10:
                         print(f"  [TX] ID=0x{msg.arbitration_id:08X} "
                               f"PGN=0x{pgn:04X} "
                               f"data={msg.data.hex(' ')}")
+
+                stats.frames_deduped = dedup.dropped
 
                 # 3. Sync timeout: if no valid frame received for too long
                 if (len(buffer) > 0 and
@@ -294,6 +389,8 @@ def main():
                 # No data — brief pause to keep CPU low
                 time.sleep(0.001)
 
+            consecutive_errors = 0  # Reset only after a successful iteration
+
         except serial.SerialException as e:
             stats.errors += 1
             consecutive_errors += 1
@@ -301,10 +398,7 @@ def main():
             if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
                 print(f"[RECOVERY] {consecutive_errors} consecutive errors — re-opening serial port...")
                 try:
-                    ser.close()
-                    time.sleep(2)
-                    ser = serial.Serial(SERIAL_PORT, SERIAL_BAUD, timeout=0.1)
-                    print(f"[RECOVERY] Serial re-opened: {ser.portstr}")
+                    ser = reopen_serial(ser, buffer)
                     consecutive_errors = 0
                 except Exception as re:
                     print(f"[RECOVERY] Re-open failed: {re}. Retrying on next cycle.")
@@ -318,10 +412,7 @@ def main():
             if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
                 print(f"[RECOVERY] {consecutive_errors} consecutive CAN errors — re-opening serial port...")
                 try:
-                    ser.close()
-                    time.sleep(2)
-                    ser = serial.Serial(SERIAL_PORT, SERIAL_BAUD, timeout=0.1)
-                    print(f"[RECOVERY] Serial re-opened: {ser.portstr}")
+                    ser = reopen_serial(ser, buffer)
                     consecutive_errors = 0
                 except Exception as re:
                     print(f"[RECOVERY] Re-open failed: {re}. Retrying on next cycle.")
@@ -336,10 +427,7 @@ def main():
             if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
                 print(f"[RECOVERY] {consecutive_errors} consecutive errors — re-opening serial port...")
                 try:
-                    ser.close()
-                    time.sleep(2)
-                    ser = serial.Serial(SERIAL_PORT, SERIAL_BAUD, timeout=0.1)
-                    print(f"[RECOVERY] Serial re-opened: {ser.portstr}")
+                    ser = reopen_serial(ser, buffer)
                     consecutive_errors = 0
                 except Exception as re:
                     print(f"[RECOVERY] Re-open failed: {re}. Retrying on next cycle.")
